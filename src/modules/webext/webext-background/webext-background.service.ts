@@ -130,21 +130,28 @@ export class WebExtBackgroundService {
   }
 
   checkForNewVersion(): void {
-    this.platformSvc.getAppVersion().then((appVersion) => {
-      return this.utilitySvc.checkForNewVersion(appVersion).then((newVersion) => {
-        if (!newVersion) {
-          return;
-        }
+    this.platformSvc
+      .getAppVersion()
+      .then((appVersion) => {
+        return this.utilitySvc.checkForNewVersion(appVersion).then((newVersion) => {
+          if (!newVersion) {
+            return;
+          }
 
-        const alert: Alert = {
-          message: this.platformSvc
-            .getI18nString(this.Strings.Alert.AppUpdateAvailable.Message)
-            .replace('{version}', `v${newVersion}`),
-          title: this.platformSvc.getI18nString(this.Strings.Alert.AppUpdateAvailable.Title)
-        };
-        this.displayAlert(alert, `${Globals.ReleaseNotesUrlStem}${newVersion}`);
+          const alert: Alert = {
+            message: this.platformSvc
+              .getI18nString(this.Strings.Alert.AppUpdateAvailable.Message)
+              .replace('{version}', `v${newVersion}`),
+            title: this.platformSvc.getI18nString(this.Strings.Alert.AppUpdateAvailable.Title)
+          };
+          this.displayAlert(alert, `${Globals.ReleaseNotesUrlStem}${newVersion}`);
+        });
+      })
+      // Nothing awaits this, so an unhandled rejection would land in the extension
+      // error console with no context
+      .catch((err) => {
+        this.logSvc.logWarning(`Failed to check for new version: ${err?.message ?? err}`);
       });
-    });
   }
 
   checkForSyncUpdates(): ng.IPromise<void> {
@@ -213,28 +220,36 @@ export class WebExtBackgroundService {
       messageToDisplay = alert.message.replace(/<[^>]*>/g, '');
     }
     const options: Notifications.CreateNotificationOptions = {
-      // Absolute url: a relative one resolves against the service worker script,
-      // which lives in the assets folder rather than at the extension root
-      iconUrl: browser.runtime.getURL(`${Globals.PathToAssets}/notification.svg`),
+      // A png, not the svg logo: the notifications API cannot decode svg and
+      // rejects with "Unable to download all specified images". Absolute url,
+      // because a relative one resolves against the service worker script, which
+      // lives in the assets folder rather than at the extension root.
+      iconUrl: browser.runtime.getURL(`${Globals.PathToAssets}/icon128.png`),
       message: messageToDisplay,
       title: alert.title,
       type: 'basic'
     };
 
     // Display notification
-    browser.notifications.create(this.utilitySvc.getUniqueishId(), options).then((notificationId) => {
-      // Add a click handler to open url if provided or if the message contains a url
-      const urlToOpenOnClick = urlInAlert ?? url;
-      if (urlToOpenOnClick) {
-        const openUrlInNewTab = () => {
-          this.platformSvc.openUrl(urlToOpenOnClick);
-        };
-        this.notificationClickHandlers.push({
-          id: notificationId,
-          eventHandler: openUrlInNewTab
-        });
-      }
-    });
+    browser.notifications
+      .create(this.utilitySvc.getUniqueishId(), options)
+      .then((notificationId) => {
+        // Add a click handler to open url if provided or if the message contains a url
+        const urlToOpenOnClick = urlInAlert ?? url;
+        if (urlToOpenOnClick) {
+          const openUrlInNewTab = () => {
+            this.platformSvc.openUrl(urlToOpenOnClick);
+          };
+          this.notificationClickHandlers.push({
+            id: notificationId,
+            eventHandler: openUrlInNewTab
+          });
+        }
+      })
+      // Failing to show a notification must not surface as an uncaught rejection
+      .catch((err) => {
+        this.logSvc.logWarning(`Failed to display notification: ${err?.message ?? err}`);
+      });
   }
 
   init(): void {
@@ -275,7 +290,13 @@ export class WebExtBackgroundService {
               }
             });
           })
-      );
+      )
+      // Startup runs detached from any caller, so anything that rejects here
+      // would otherwise be reported as an uncaught error against background.js
+      // with no indication of which step failed
+      .catch((err) => {
+        this.logSvc.logWarning(`Startup failed: ${err?.name ?? 'Error'}: ${err?.message ?? err}`);
+      });
   }
 
   installExtension(): ng.IPromise<void> {

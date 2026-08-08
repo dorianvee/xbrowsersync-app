@@ -17,6 +17,11 @@ export class BaseError extends Error {
     }
     this.stack = this.stack.replace(/^(Error)/, `$1 (${this.constructor.name})`);
 
+    // Without this every subclass inherits the name "Error", so an error thrown
+    // with no message shows up in the extension error console as a bare
+    // "Uncaught (in promise) Error" with nothing to identify it.
+    this.name = this.constructor.name;
+
     // Set logged flag to default value
     this.logged = false;
   }
