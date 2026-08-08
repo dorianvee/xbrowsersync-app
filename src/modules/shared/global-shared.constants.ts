@@ -23,6 +23,7 @@ export default {
   LookaheadMinChars: 2,
   MinApiVersion: '1.1.9',
   PathToAssets: 'assets',
+  PathToOffscreenDocument: 'offscreen.html',
   QrCode: {
     Delimiter: '|$$|'
   },

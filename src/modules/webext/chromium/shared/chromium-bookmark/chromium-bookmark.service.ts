@@ -11,7 +11,6 @@ import {
   MoveNativeBookmarkChangeData
 } from '../../../../shared/bookmark/bookmark.interface';
 import {
-  BaseError,
   BookmarkMappingNotFoundError,
   ContainerNotFoundError,
   FailedCreateNativeBookmarksError,
@@ -26,6 +25,8 @@ export class ChromiumBookmarkService extends WebExtBookmarkService {
   otherBookmarksNodeId = '2';
   toolbarBookmarksNodeId = '1';
   unsupportedContainers: string[] = [BookmarkContainer.Menu];
+
+  nativeEventListenersRegistered = false;
 
   clearNativeBookmarks(): ng.IPromise<void> {
     // Get native container ids
@@ -224,41 +225,37 @@ export class ChromiumBookmarkService extends WebExtBookmarkService {
     });
   }
 
+  /**
+   * Attaches the native bookmark event listeners for the lifetime of this
+   * context. Must be called synchronously while the service worker is starting.
+   *
+   * Chrome recycles an idle MV3 service worker after about thirty seconds and
+   * only re-runs top level module code when it wakes it again. Listeners added
+   * later, from asynchronous startup work, are therefore absent for every run of
+   * the worker after the first, which silently stops local bookmark changes from
+   * ever reaching the sync queue. Registering here and suppressing via a flag
+   * keeps the listeners attached for every run of the worker.
+   */
+  registerNativeEventListeners(): void {
+    if (this.nativeEventListenersRegistered) {
+      return;
+    }
+    this.nativeEventListenersRegistered = true;
+    browser.bookmarks.onCreated.addListener(this.onNativeBookmarkCreated);
+    browser.bookmarks.onRemoved.addListener(this.onNativeBookmarkRemoved);
+    browser.bookmarks.onChanged.addListener(this.onNativeBookmarkChanged);
+    (browser.bookmarks as any).onChildrenReordered.addListener(this.onNativeBookmarkChildrenReordered);
+    browser.bookmarks.onMoved.addListener(this.onNativeBookmarkMoved);
+  }
+
   disableEventListeners(): ng.IPromise<void> {
-    return this.$q
-      .all([
-        (browser.bookmarks as any).onChildrenReordered.removeListener(this.onNativeBookmarkChildrenReordered),
-        browser.bookmarks.onCreated.removeListener(this.onNativeBookmarkCreated),
-        browser.bookmarks.onRemoved.removeListener(this.onNativeBookmarkRemoved),
-        browser.bookmarks.onChanged.removeListener(this.onNativeBookmarkChanged),
-        browser.bookmarks.onMoved.removeListener(this.onNativeBookmarkMoved)
-      ])
-      .then(() => {})
-      .catch((err) => {
-        this.logSvc.logWarning('Failed to disable event listeners');
-        throw new BaseError(undefined, err);
-      });
+    this.nativeEventsSuppressed = true;
+    return this.$q.resolve();
   }
 
   enableEventListeners(): ng.IPromise<void> {
-    return this.disableEventListeners()
-      .then(() => {
-        return this.utilitySvc.isSyncEnabled();
-      })
-      .then((syncEnabled) => {
-        if (!syncEnabled) {
-          return;
-        }
-        browser.bookmarks.onCreated.addListener(this.onNativeBookmarkCreated);
-        browser.bookmarks.onRemoved.addListener(this.onNativeBookmarkRemoved);
-        browser.bookmarks.onChanged.addListener(this.onNativeBookmarkChanged);
-        (browser.bookmarks as any).onChildrenReordered.addListener(this.onNativeBookmarkChildrenReordered);
-        browser.bookmarks.onMoved.addListener(this.onNativeBookmarkMoved);
-      })
-      .catch((err) => {
-        this.logSvc.logWarning('Failed to enable event listeners');
-        throw new BaseError(undefined, err);
-      });
+    this.nativeEventsSuppressed = false;
+    return this.$q.resolve();
   }
 
   ensureContainersExist(bookmarks: Bookmark[]): Bookmark[] {
@@ -493,6 +490,9 @@ export class ChromiumBookmarkService extends WebExtBookmarkService {
 
   @boundMethod
   onNativeBookmarkChildrenReordered(...args: any[]): void {
+    if (this.nativeEventsSuppressed) {
+      return;
+    }
     this.logSvc.logInfo('onChildrenReordered event detected');
     this.queueNativeBookmarkEvent(BookmarkChangeType.ChildrenReordered, ...args);
   }

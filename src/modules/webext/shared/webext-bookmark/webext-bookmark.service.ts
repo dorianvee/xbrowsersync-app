@@ -56,6 +56,14 @@ export abstract class WebExtBookmarkService implements BookmarkService {
   processNativeBookmarkEventsTimeout: ng.IPromise<void>;
   unsupportedContainers: string[] = [];
 
+  /**
+   * Set while the extension is itself writing to native bookmarks, so its own
+   * writes are not fed back into the sync queue. Implementations that keep their
+   * native event listeners permanently attached (see ChromiumBookmarkService)
+   * use this instead of removing and re-adding listeners.
+   */
+  nativeEventsSuppressed = false;
+
   static $inject = [
     '$injector',
     '$q',
@@ -479,24 +487,36 @@ export abstract class WebExtBookmarkService implements BookmarkService {
 
   @boundMethod
   onNativeBookmarkChanged(...args: any[]): void {
+    if (this.nativeEventsSuppressed) {
+      return;
+    }
     this.logSvc.logInfo('onChanged event detected');
     this.queueNativeBookmarkEvent(BookmarkChangeType.Modify, ...args);
   }
 
   @boundMethod
   onNativeBookmarkCreated(...args: any[]): void {
+    if (this.nativeEventsSuppressed) {
+      return;
+    }
     this.logSvc.logInfo('onCreated event detected');
     this.queueNativeBookmarkEvent(BookmarkChangeType.Add, ...args);
   }
 
   @boundMethod
   onNativeBookmarkMoved(...args: any[]): void {
+    if (this.nativeEventsSuppressed) {
+      return;
+    }
     this.logSvc.logInfo('onMoved event detected');
     this.queueNativeBookmarkEvent(BookmarkChangeType.Move, ...args);
   }
 
   @boundMethod
   onNativeBookmarkRemoved(...args: any[]): void {
+    if (this.nativeEventsSuppressed) {
+      return;
+    }
     this.logSvc.logInfo('onRemoved event detected');
     this.queueNativeBookmarkEvent(BookmarkChangeType.Remove, ...args);
   }
@@ -904,16 +924,26 @@ export abstract class WebExtBookmarkService implements BookmarkService {
       }
     };
 
-    // Iterate through the queue and process the events
-    this.utilitySvc.asyncWhile<any>(this.nativeBookmarkEventsQueue, condition, action).then(() => {
-      this.$timeout(() => {
-        this.syncSvc.executeSync().then(() => {
-          // Move native unsupported containers into the correct order
-          return this.disableEventListeners()
-            .then(() => this.reorderUnsupportedContainers())
-            .then(() => this.enableEventListeners());
-        });
-      }, 100);
+    // Native events are captured whenever the extension is running, so drop them
+    // here if sync is switched off rather than gating listener registration,
+    // which cannot be done reliably in an MV3 service worker.
+    this.utilitySvc.isSyncEnabled().then((syncEnabled) => {
+      if (!syncEnabled) {
+        this.nativeBookmarkEventsQueue = [];
+        return;
+      }
+
+      // Iterate through the queue and process the events
+      this.utilitySvc.asyncWhile<any>(this.nativeBookmarkEventsQueue, condition, action).then(() => {
+        this.$timeout(() => {
+          this.syncSvc.executeSync().then(() => {
+            // Move native unsupported containers into the correct order
+            return this.disableEventListeners()
+              .then(() => this.reorderUnsupportedContainers())
+              .then(() => this.enableEventListeners());
+          });
+        }, 100);
+      });
     });
   }
 
@@ -944,6 +974,11 @@ export abstract class WebExtBookmarkService implements BookmarkService {
   }
 
   queueNativeBookmarkEvent(changeType: BookmarkChangeType, ...eventArgs: any[]): void {
+    // Ignore the changes the extension is making to native bookmarks itself
+    if (this.nativeEventsSuppressed) {
+      return;
+    }
+
     // Clear timeout
     if (this.processNativeBookmarkEventsTimeout) {
       this.$timeout.cancel(this.processNativeBookmarkEventsTimeout);

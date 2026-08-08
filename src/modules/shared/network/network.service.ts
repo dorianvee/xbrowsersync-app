@@ -44,12 +44,14 @@ export class NetworkService {
   }
 
   isNetworkConnected(): boolean {
-    return (window as any).Connection &&
-      (window.navigator as any).connection &&
-      (window.navigator as any).connection.type
-      ? (window.navigator as any).connection.type !== (window as any).Connection.NONE &&
-          (window.navigator as any).connection.type !== (window as any).Connection.UNKNOWN
-      : window.navigator.onLine;
+    // `window` does not exist in an MV3 service worker; fall back to the
+    // worker global scope, which still exposes navigator.onLine.
+    // eslint-disable-next-line no-restricted-globals
+    const globalScope: any = typeof window !== 'undefined' ? window : (self as any);
+    const nav: any = globalScope?.navigator;
+    return globalScope.Connection && nav?.connection && nav.connection.type
+      ? nav.connection.type !== globalScope.Connection.NONE && nav.connection.type !== globalScope.Connection.UNKNOWN
+      : (nav?.onLine ?? true);
   }
 
   isNetworkConnectionError(err: Error): boolean {

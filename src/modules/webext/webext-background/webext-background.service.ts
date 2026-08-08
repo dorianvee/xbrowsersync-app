@@ -1,4 +1,3 @@
-import angular from 'angular';
 import { Injectable } from 'angular-ts-decorators';
 import { boundMethod } from 'autobind-decorator';
 import browser, { Alarms, Downloads, Notifications } from 'webextension-polyfill';
@@ -25,8 +24,8 @@ import { SyncService } from '../../shared/sync/sync.service';
 import { TelemetryService } from '../../shared/telemetry/telemetry.service';
 import { UpgradeService } from '../../shared/upgrade/upgrade.service';
 import { UtilityService } from '../../shared/utility/utility.service';
-import { ChromiumBookmarkService } from '../chromium/shared/chromium-bookmark/chromium-bookmark.service';
 import { BookmarkIdMapperService } from '../shared/bookmark-id-mapper/bookmark-id-mapper.service';
+import { WebExtBookmarkService } from '../shared/webext-bookmark/webext-bookmark.service';
 import {
   DownloadFileMessage,
   EnableAutoBackUpMessage,
@@ -34,6 +33,12 @@ import {
   Message,
   SyncBookmarksMessage
 } from '../webext.interface';
+import {
+  OffscreenAction,
+  OffscreenCreateObjectUrlMessage,
+  OffscreenMessageTarget,
+  OffscreenObjectUrlResult
+} from './offscreen.interface';
 
 @Injectable('WebExtBackgroundService')
 export class WebExtBackgroundService {
@@ -46,7 +51,7 @@ export class WebExtBackgroundService {
   backupRestoreSvc: BackupRestoreService;
   bookmarkIdMapperSvc: BookmarkIdMapperService;
   bookmarkHelperSvc: BookmarkHelperService;
-  bookmarkSvc: ChromiumBookmarkService;
+  bookmarkSvc: WebExtBookmarkService;
   logSvc: LogService;
   networkSvc: NetworkService;
   platformSvc: PlatformService;
@@ -58,6 +63,9 @@ export class WebExtBackgroundService {
   utilitySvc: UtilityService;
 
   notificationClickHandlers: any[] = [];
+
+  // Tracks the in-flight creation of the offscreen download document
+  offscreenDocumentPromise: Promise<void> | undefined;
 
   static $inject = [
     '$exceptionHandler',
@@ -86,7 +94,7 @@ export class WebExtBackgroundService {
     BackupRestoreSvc: BackupRestoreService,
     BookmarkHelperSvc: BookmarkHelperService,
     BookmarkIdMapperSvc: BookmarkIdMapperService,
-    BookmarkSvc: ChromiumBookmarkService,
+    BookmarkSvc: WebExtBookmarkService,
     LogSvc: LogService,
     NetworkSvc: NetworkService,
     PlatformSvc: PlatformService,
@@ -194,11 +202,20 @@ export class WebExtBackgroundService {
     // Strip html tags from message
     const urlRegex = new RegExp(Globals.URL.ValidUrlRegex, 'i');
     const urlInAlert = alert.message.match(urlRegex)?.find(Boolean);
-    const messageToDisplay = urlInAlert
-      ? new DOMParser().parseFromString(`<span>${alert.message}</span>`, 'text/xml').firstElementChild.textContent
-      : alert.message;
+    // Strip HTML tags from message for notification display
+    let messageToDisplay = alert.message;
+    if (typeof DOMParser !== 'undefined') {
+      messageToDisplay =
+        new DOMParser().parseFromString(`<span>${alert.message}</span>`, 'text/xml').firstElementChild.textContent ??
+        alert.message;
+    } else {
+      // Fallback for service worker context: strip tags with regex
+      messageToDisplay = alert.message.replace(/<[^>]*>/g, '');
+    }
     const options: Notifications.CreateNotificationOptions = {
-      iconUrl: `${Globals.PathToAssets}/notification.svg`,
+      // Absolute url: a relative one resolves against the service worker script,
+      // which lives in the assets folder rather than at the extension root
+      iconUrl: browser.runtime.getURL(`${Globals.PathToAssets}/notification.svg`),
       message: messageToDisplay,
       title: alert.title,
       type: 'basic'
@@ -217,17 +234,6 @@ export class WebExtBackgroundService {
           eventHandler: openUrlInNewTab
         });
       }
-    });
-  }
-
-  getDownloadById(id: number): ng.IPromise<Downloads.DownloadItem> {
-    return browser.downloads.search({ id }).then((results) => {
-      const [download] = results;
-      if ((download ?? undefined) === undefined) {
-        this.logSvc.logWarning('Failed to find download');
-        return;
-      }
-      return download;
     });
   }
 
@@ -322,10 +328,9 @@ export class WebExtBackgroundService {
     }
   }
 
-  onInstall(event: InputEvent): void {
+  onInstall(reason?: string): void {
     // Check if fresh install needed
-    const details = angular.element(event.currentTarget as Element).data('details');
-    (details?.reason === 'install' ? this.installExtension() : this.$q.resolve()).then(() => this.init());
+    (reason === 'install' ? this.installExtension() : this.$q.resolve()).then(() => this.init());
   }
 
   @boundMethod
@@ -352,7 +357,14 @@ export class WebExtBackgroundService {
   }
 
   @boundMethod
-  onMessage(message: unknown): Promise<any> {
+  onMessage(message: unknown): Promise<any> | undefined {
+    // Messages addressed to the offscreen document are not background commands.
+    // Returning undefined leaves them for the offscreen listener, so the two
+    // listeners never race to answer the same message.
+    if ((message as { target?: string })?.target === OffscreenMessageTarget) {
+      return undefined;
+    }
+
     // Use native Promise not $q otherwise browser.runtime.sendMessage will return immediately in Firefox
     return new Promise((resolve, reject) => {
       const msg = message as Message;
@@ -431,42 +443,129 @@ export class WebExtBackgroundService {
       return this.$q.reject(new Error('File contents parameter missing.'));
     }
 
-    return new this.$q<string | void>((resolve, reject) => {
-      // Use create a new object url using contents and trigger download
-      const file = new Blob([textContents], { type: 'text/plain' });
-      const url = URL.createObjectURL(file);
-      browser.downloads
-        .download({
-          filename,
-          saveAs: displaySaveDialog,
-          url
+    // URL.createObjectURL is not exposed to service workers and browser.downloads
+    // rejects data urls, so an offscreen document mints the blob url and the
+    // worker runs the download with it.
+    const createUrlMessage: OffscreenCreateObjectUrlMessage = {
+      target: OffscreenMessageTarget,
+      action: OffscreenAction.CreateObjectUrl,
+      textContents
+    };
+
+    return this.$q.resolve(
+      this.ensureOffscreenDocument()
+        .then(() => browser.runtime.sendMessage(createUrlMessage) as Promise<OffscreenObjectUrlResult>)
+        .then((result) => {
+          if (!result?.url) {
+            this.logSvc.logWarning(`Failed to create object url: ${result?.error ?? 'no response'}`);
+            throw new FailedDownloadFileError();
+          }
+          return this.downloadObjectUrl(result.url, filename, displaySaveDialog);
         })
-        .then((downloadId) => {
-          const onChangedHandler = (delta: Downloads.OnChangedDownloadDeltaType) => {
-            switch (delta.state?.current) {
-              case 'complete':
-                URL.revokeObjectURL(url);
-                browser.downloads.onChanged.removeListener(onChangedHandler);
-                this.getDownloadById(downloadId).then((download) => {
-                  this.logSvc.logInfo(`Downloaded file ${download.filename}`);
-                  resolve(download.filename);
-                });
-                break;
-              case 'interrupted':
-                URL.revokeObjectURL(url);
-                browser.downloads.onChanged.removeListener(onChangedHandler);
-                if (delta.error?.current === 'USER_CANCELED') {
-                  resolve();
-                } else {
-                  reject(new FailedDownloadFileError());
-                }
-                break;
-              default:
-            }
+        // Offscreen documents keep the service worker alive for as long as they
+        // exist, and closing this one revokes the blob url with it, so close it
+        // once the download has finished reading the blob.
+        .finally(() => this.closeOffscreenDocument())
+    );
+  }
+
+  /**
+   * Starts a download from an already created object url and resolves once the
+   * browser reports it finished. Resolves undefined if the user cancels.
+   */
+  downloadObjectUrl(url: string, filename: string, displaySaveDialog: boolean): Promise<string | void> {
+    return new Promise<string | void>((resolve, reject) => {
+      browser.downloads.download({ filename, saveAs: displaySaveDialog, url }).then((downloadId) => {
+        const onChangedHandler = (delta: Downloads.OnChangedDownloadDeltaType) => {
+          // onChanged fires for every download in the browser, not just this one
+          if (delta.id !== downloadId) {
+            return;
+          }
+
+          const finish = (settle: () => void) => {
+            browser.downloads.onChanged.removeListener(onChangedHandler);
+            settle();
           };
-          browser.downloads.onChanged.addListener(onChangedHandler);
-        }, reject);
+
+          switch (delta.state?.current) {
+            case 'complete':
+              finish(() =>
+                browser.downloads.search({ id: downloadId }).then(
+                  ([download]) => {
+                    this.logSvc.logInfo(`Downloaded file ${download?.filename ?? filename}`);
+                    resolve(download?.filename);
+                  },
+                  () => resolve(undefined)
+                )
+              );
+              break;
+            case 'interrupted':
+              finish(() =>
+                delta.error?.current === 'USER_CANCELED' ? resolve() : reject(new FailedDownloadFileError())
+              );
+              break;
+            default:
+          }
+        };
+
+        browser.downloads.onChanged.addListener(onChangedHandler);
+      }, reject);
     });
+  }
+
+  /**
+   * Creates the offscreen document if it is not already open. Only one offscreen
+   * document may exist per extension, so concurrent callers share a single
+   * in-flight creation.
+   */
+  ensureOffscreenDocument(): Promise<void> {
+    // eslint-disable-next-line no-restricted-globals
+    const chromeApi = (self as any).chrome;
+    if (!chromeApi?.offscreen) {
+      return Promise.reject(new FailedDownloadFileError());
+    }
+
+    if (!this.offscreenDocumentPromise) {
+      this.offscreenDocumentPromise = Promise.resolve()
+        .then(() =>
+          chromeApi.runtime.getContexts ? chromeApi.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] }) : []
+        )
+        .then((contexts: unknown[]) => {
+          if (contexts?.length) {
+            return undefined;
+          }
+          return chromeApi.offscreen.createDocument({
+            url: Globals.PathToOffscreenDocument,
+            reasons: [chromeApi.offscreen.Reason?.BLOBS ?? 'BLOBS'],
+            justification: 'Create blob urls for backup and log file downloads, which service workers cannot do.'
+          });
+        })
+        .then(() => {})
+        .catch((err: Error) => {
+          // A concurrent create may have won the race, which is not a failure
+          if (/single offscreen/i.test(err?.message ?? '')) {
+            return;
+          }
+          this.offscreenDocumentPromise = undefined;
+          throw err;
+        });
+    }
+
+    return this.offscreenDocumentPromise;
+  }
+
+  closeOffscreenDocument(): Promise<void> {
+    this.offscreenDocumentPromise = undefined;
+    // eslint-disable-next-line no-restricted-globals
+    const chromeApi = (self as any).chrome;
+    if (!chromeApi?.offscreen?.closeDocument) {
+      return Promise.resolve();
+    }
+    return Promise.resolve(chromeApi.offscreen.closeDocument()).then(
+      () => {},
+      // Closing a document that is already gone is not an error worth surfacing
+      () => {}
+    );
   }
 
   runEnableAutoBackUpCommand(message: EnableAutoBackUpMessage): ng.IPromise<void> {
@@ -531,7 +630,7 @@ export class WebExtBackgroundService {
   runSyncBookmarksCommand(message: SyncBookmarksMessage): ng.IPromise<void> {
     const { sync, runSync } = message;
     // If no sync has been provided, process current sync queue and check for updates
-    if (angular.isUndefined(sync)) {
+    if (sync === undefined) {
       return this.syncSvc.executeSync();
     }
     return this.syncSvc.queueSync(sync, runSync);
