@@ -441,12 +441,12 @@ export class ChromiumBookmarkService extends WebExtBookmarkService {
         return browser.bookmarks.getTree().then((tree) => {
           // Get the root child nodes
           const [root] = tree;
-          const otherBookmarksNode = root.children.find((x) => {
-            return x.id === this.otherBookmarksNodeId;
-          });
-          const toolbarBookmarksNode = root.children.find((x) => {
-            return x.id === this.toolbarBookmarksNodeId;
-          });
+          const otherBookmarksNode = this.findRootContainerNode(root.children, 'other', this.otherBookmarksNodeId);
+          const toolbarBookmarksNode = this.findRootContainerNode(
+            root.children,
+            'bookmarks-bar',
+            this.toolbarBookmarksNodeId
+          );
 
           // Throw an error if a native container node is not found
           if (!otherBookmarksNode || !toolbarBookmarksNode) {
@@ -473,6 +473,41 @@ export class ChromiumBookmarkService extends WebExtBookmarkService {
           return containerIds;
         });
       });
+  }
+
+  /**
+   * Locates one of Chrome's permanent bookmark folders among the root's children.
+   *
+   * The node ids '1' and '2' are the historical ids of the bookmarks bar and
+   * other bookmarks, and they are still correct for a plain local profile. They
+   * are not guaranteed though: a profile using Chrome's account bookmarks can
+   * expose permanent folders under different ids, which made this lookup fail
+   * with "Missing container: other bookmarks". Chrome 134 and later label these
+   * folders with folderType, so fall back to that when the id lookup misses.
+   *
+   * The id is tried first so profiles that already work are entirely unaffected.
+   */
+  findRootContainerNode(
+    rootChildren: NativeBookmarks.BookmarkTreeNode[],
+    folderType: string,
+    legacyNodeId: string
+  ): NativeBookmarks.BookmarkTreeNode | undefined {
+    const nodes = rootChildren ?? [];
+    const byLegacyId = nodes.find((x) => x.id === legacyNodeId);
+    if (byLegacyId) {
+      return byLegacyId;
+    }
+
+    const byFolderType = nodes.filter((x) => (x as any).folderType === folderType);
+    if (byFolderType.length < 2) {
+      return byFolderType[0];
+    }
+
+    // A signed in profile can expose both a local and an account copy of the
+    // same permanent folder. Prefer the local one, matching what the legacy ids
+    // pointed at, so synced bookmarks are not pushed into the browser's own
+    // account sync behind the user's back.
+    return byFolderType.find((x) => (x as any).syncing === false) ?? byFolderType[0];
   }
 
   isSeparator(nativeBookmark: NativeBookmarks.BookmarkTreeNode): boolean {

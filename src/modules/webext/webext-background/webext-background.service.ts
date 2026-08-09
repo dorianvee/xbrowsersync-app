@@ -351,7 +351,14 @@ export class WebExtBackgroundService {
 
   onInstall(reason?: string): void {
     // Check if fresh install needed
-    (reason === 'install' ? this.installExtension() : this.$q.resolve()).then(() => this.init());
+    (reason === 'install' ? this.installExtension() : this.$q.resolve())
+      .then(() => this.init())
+      // installExtension runs before init and had no handler of its own, so a
+      // failure here was reported as an uncaught rejection against background.js
+      // rather than as something the user could act on
+      .catch((err) => {
+        this.logSvc.logWarning(`Install failed: ${err?.name ?? 'Error'}: ${err?.message ?? err}`);
+      });
   }
 
   @boundMethod
