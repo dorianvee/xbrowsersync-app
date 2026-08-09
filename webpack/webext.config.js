@@ -75,7 +75,20 @@ module.exports = (env, argv) => {
               const appPackage = JSON.parse(fs.readFileSync(Path.resolve(__dirname, '../package.json')));
               const manifest = JSON.parse(buffer.toString());
               manifest.version = appPackage.version;
-              manifest.version_name = appPackage.version;
+
+              // Stamp the build into version_name so the loaded build is
+              // identifiable from chrome://extensions. Without it there is no
+              // way to tell an installed build apart from an older one.
+              let build = '';
+              try {
+                build = ` (${require('child_process')
+                  .execSync('git rev-parse --short HEAD', { stdio: ['ignore', 'pipe', 'ignore'] })
+                  .toString()
+                  .trim()})`;
+              } catch (err) {
+                // Not a git checkout, or git unavailable: the version alone will do
+              }
+              manifest.version_name = `${appPackage.version}${build}`;
               return JSON.stringify(manifest, null, 2);
             }
           }
