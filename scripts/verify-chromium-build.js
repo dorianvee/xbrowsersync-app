@@ -147,6 +147,15 @@ const swTarget = async () => (await targets().catch(() => [])).find((t) => t.typ
   });
   await send(ws, 'Runtime.enable');
 
+  // A fresh profile opens on the help screen, so the login view (and the
+  // password strength directive it mounts) would never be reached
+  await evaluate(
+    ws,
+    `new Promise(res => { const q = indexedDB.open('xbs-store');
+       q.onsuccess = () => { const tx = q.result.transaction('xbs', 'readwrite');
+         tx.objectStore('xbs').put(false, 'displayHelp'); tx.oncomplete = () => res('ok'); }; })`
+  );
+
   // --- the popup renders --------------------------------------------------
   const version = await (await fetch(`http://127.0.0.1:${PORT}/json/version`)).json();
   const browserWs = await connect(version.webSocketDebuggerUrl);
@@ -160,6 +169,44 @@ const swTarget = async () => (await targets().catch(() => [])).find((t) => t.typ
 
   const rendered = await evaluate(pageWs, `document.querySelector('app') ? document.querySelector('app').innerHTML.length : 0`);
   check('popup renders content', typeof rendered === 'number' && rendered > 500, `app innerHTML length ${rendered}`);
+
+  // The login view is where sync is set up, and it mounts the password strength
+  // directive, which pulls in the zxcvbn language packs
+  // The app installs its own $exceptionHandler, which swallows failures and
+  // reports them through $log.warn, so capturing only console errors and
+  // uncaught exceptions would miss most real breakage in the UI
+  const pageErrors = [];
+  const pageConsole = [];
+  pageWs.on('message', (d) => {
+    const m = JSON.parse(d);
+    if (m.method === 'Runtime.exceptionThrown') {
+      pageErrors.push(m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text);
+    }
+    if (m.method === 'Runtime.consoleAPICalled') {
+      const text = m.params.args.map((a) => a.value ?? a.description ?? '').join(' ');
+      pageConsole.push(`${m.params.type}: ${text}`);
+      if (m.params.type === 'error') pageErrors.push(text);
+    }
+  });
+  await send(pageWs, 'Runtime.enable');
+  await send(pageWs, 'Page.navigate', { url: `chrome-extension://${extId}/app.html#!/login` });
+  await sleep(5000);
+  // Require the password field specifically: it is what carries the
+  // passwordStrength directive, so a looser selector would pass without ever
+  // exercising the code under test
+  const loginRendered = await evaluate(pageWs, `!!document.querySelector('input[type=password]')`);
+  const dictionaryError = [...pageErrors, ...pageConsole].filter((e) => /dictionary|zxcvbn/i.test(e));
+  check('login view renders', loginRendered === true);
+  check(
+    'password strength language packs load',
+    dictionaryError.length === 0,
+    dictionaryError.length ? dictionaryError.join('\n          ') : undefined
+  );
+  check(
+    'no errors on the login view',
+    pageErrors.length === 0,
+    pageErrors.length ? pageErrors.map((e) => e.split('\n')[0]).join('\n          ') : undefined
+  );
 
   const popupSend = (message) =>
     evaluate(
