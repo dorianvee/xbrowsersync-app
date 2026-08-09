@@ -21,6 +21,7 @@
     "watch:chromium": "npm run --silent build:chromium:dev -- --watch",
     "package:chromium": "npm run --silent build:chromium && echo Packaging platform CHROMIUM... && node ./scripts/update-build-number.js chromium && node ./scripts/create-zip-package.js chromium",
     "postpackage:chromium": "echo Package saved to ./dist",
+    "verify:chromium": "node ./scripts/verify-chromium-build.js",
     "webpack:firefox": "webpack --config ./webpack/firefox.config.js",
     "build:firefox": "npm run --silent lint:fix && echo Building platform FIREFOX to ./build/firefox... && rimraf ./build/firefox && npm run --silent webpack:firefox",
     "build:firefox:dev": "npm run --silent build:firefox -- -- --mode=development",
@@ -114,6 +115,7 @@
     "webpack": "^5.64.0",
     "webpack-bundle-analyzer": "^4.5.0",
     "webpack-cli": "^5.0.0",
+    "ws": "^8.21.3",
     "xml2js": "^0.6.0",
     "zip-dir": "^2.0.0"
   },

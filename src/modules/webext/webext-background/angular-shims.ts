@@ -67,6 +67,12 @@ const $timeoutFactory = (): ng.ITimeoutService => {
     });
     promise.$$timeoutId = timeoutId;
     promise.$$reject = rejectFn;
+    // Cancelling rejects, matching AngularJS, but callers here treat $timeout as
+    // fire and forget and none of them attach a rejection handler. Without this
+    // every cancelled timeout becomes an uncaught "$timeout cancelled" rejection
+    // in the worker. Attaching a handler to this promise marks it as handled
+    // while still letting a caller observe the rejection if it chooses to.
+    promise.catch(() => {});
     return promise;
   };
 

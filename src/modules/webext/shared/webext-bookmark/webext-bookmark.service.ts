@@ -936,12 +936,22 @@ export abstract class WebExtBookmarkService implements BookmarkService {
       // Iterate through the queue and process the events
       this.utilitySvc.asyncWhile<any>(this.nativeBookmarkEventsQueue, condition, action).then(() => {
         this.$timeout(() => {
-          this.syncSvc.executeSync().then(() => {
-            // Move native unsupported containers into the correct order
-            return this.disableEventListeners()
-              .then(() => this.reorderUnsupportedContainers())
-              .then(() => this.enableEventListeners());
-          });
+          this.syncSvc
+            .executeSync()
+            .then(() => {
+              // Move native unsupported containers into the correct order
+              return this.disableEventListeners()
+                .then(() => this.reorderUnsupportedContainers())
+                .then(() => this.enableEventListeners());
+            })
+            // Nothing awaits this sync, so a failure here would otherwise be
+            // reported as an uncaught rejection with no indication that it came
+            // from processing native bookmark events
+            .catch((err) => {
+              this.logSvc.logWarning(
+                `Failed to sync native bookmark changes: ${err?.name ?? 'Error'}: ${err?.message ?? err}`
+              );
+            });
         }, 100);
       });
     });
