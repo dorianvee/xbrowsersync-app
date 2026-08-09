@@ -218,4 +218,44 @@ describe('ApiXbrowsersyncService', () => {
 
     expect(result.maxSyncSize).toBe(512);
   });
+
+  // The service message comes from a user-configurable sync service url, so it
+  // is untrusted, and it is rendered through an ng-bind-html binding
+  describe('formatServiceInfo: service message is never returned as raw markup', () => {
+    const hostile = '<img src=x onerror="alert(1)"><script>alert(2)</script>';
+
+    // The DOM branch runs real DOMPurify, which does not resolve under jest's
+    // module interop. Rather than assert against a mock of the sanitizer, that
+    // branch is covered end to end against a real browser in
+    // scripts/verify-chromium-build.js.
+
+    test('escapes the message in a service worker, where no sanitizer exists', () => {
+      // Service workers have no DOMParser, which is the branch that previously
+      // returned the server's string untouched
+      const realDOMParser = (global as any).DOMParser;
+      delete (global as any).DOMParser;
+      try {
+        const result = apiSvc.formatServiceInfo({
+          status: 1,
+          version: '1.1.13',
+          maxSyncSize: 0,
+          message: hostile
+        } as any);
+
+        expect(result.message).not.toContain('<img');
+        expect(result.message).not.toContain('<script');
+        expect(result.message).toContain('&lt;img');
+      } finally {
+        (global as any).DOMParser = realDOMParser;
+      }
+    });
+
+    test('escapeHtml neutralises every markup-significant character', () => {
+      expect(apiSvc.escapeHtml(`<&>"'`)).toBe('&lt;&amp;&gt;&quot;&#39;');
+    });
+
+    test('escapeHtml escapes ampersands first so entities are not double-decoded', () => {
+      expect(apiSvc.escapeHtml('&lt;script&gt;')).toBe('&amp;lt;script&amp;gt;');
+    });
+  });
 });

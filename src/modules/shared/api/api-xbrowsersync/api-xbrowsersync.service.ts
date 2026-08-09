@@ -293,21 +293,44 @@ export class ApiXbrowsersyncService implements ApiService {
     throw this.getErrorFromHttpResponse(response);
   }
 
+  /**
+   * Neutralises markup in untrusted text. Used where a sanitizer is unavailable,
+   * so the result renders as visible text rather than as markup.
+   */
+  escapeHtml(value: string): string {
+    return value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   formatServiceInfo(serviceInfoResponse?: ApiXbrowsersyncServiceInfoResponse): ApiXbrowsersyncServiceInfo {
     if (!serviceInfoResponse) {
       return;
     }
 
-    // Render markdown and add link classes to service message
-    // DOMParser/DOMPurify require DOM — skip rich formatting in service worker context
+    // The service message is controlled by whoever runs the sync service, which
+    // is a user-configurable url, so it is untrusted input that ends up in an
+    // ng-bind-html binding. Every branch below must therefore yield markup that
+    // is already safe to render.
     let message = serviceInfoResponse.message ?? '';
-    if (message && typeof DOMParser !== 'undefined') {
-      message = marked.parse(message) as string;
-      const messageDom = new DOMParser().parseFromString(message, 'text/html');
-      messageDom.querySelectorAll('a').forEach((hyperlink) => {
-        hyperlink.className = 'new-tab';
-      });
-      message = DOMPurify.sanitize(messageDom.body.firstElementChild.innerHTML);
+    if (message) {
+      if (typeof DOMParser === 'undefined') {
+        // Service worker: no DOMParser and no DOMPurify, so rich formatting is
+        // not possible. Escape rather than passing the raw string through, so
+        // this value stays safe even if it is later handed to the UI.
+        message = this.escapeHtml(message);
+      } else {
+        // Render markdown and add link classes to service message
+        message = marked.parse(message) as string;
+        const messageDom = new DOMParser().parseFromString(message, 'text/html');
+        messageDom.querySelectorAll('a').forEach((hyperlink) => {
+          hyperlink.className = 'new-tab';
+        });
+        message = DOMPurify.sanitize(messageDom.body.firstElementChild.innerHTML);
+      }
     }
 
     return {

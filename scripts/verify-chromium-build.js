@@ -217,6 +217,29 @@ const swTarget = async () => (await targets().catch(() => [])).find((t) => t.typ
        ]).then(r => JSON.stringify(r))`
     ).then((s) => JSON.parse(s));
 
+  // --- the untrusted service message --------------------------------------
+  // The sync service url is user-configurable, so the message it returns is
+  // untrusted, and it lands in an ng-bind-html binding. Exercise the real
+  // sanitizer through the live injector rather than a mock of it.
+  const sanitized = await evaluate(
+    pageWs,
+    `(() => {
+       try {
+         const api = angular.element(document.body).injector().get('ApiXbrowsersyncService');
+         const out = api.formatServiceInfo({ status: 1, version: '1.1.13', maxSyncSize: 0,
+           message: '<img src=x onerror="alert(1)"><scr' + 'ipt>alert(2)</scr' + 'ipt>[x](javascript:alert(3))' });
+         return JSON.stringify({ message: out.message });
+       } catch (e) { return JSON.stringify({ error: e.message }); }
+     })()`
+  );
+  const parsedSanitized = JSON.parse(sanitized);
+  const msg = parsedSanitized.message ?? '';
+  check(
+    'hostile service message is sanitised by the real sanitizer',
+    !parsedSanitized.error && !/onerror|<script|javascript:/i.test(msg),
+    parsedSanitized.error ? `injector error: ${parsedSanitized.error}` : `message=${JSON.stringify(msg)}`
+  );
+
   // --- downloads ----------------------------------------------------------
   const contents = '{"xbrowsersync":{"data":"round trip"}}';
   const download = await popupSend({
